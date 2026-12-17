@@ -589,3 +589,32 @@ func TestRotate_BackToBackKeepsEveryBackup(t *testing.T) {
 		t.Errorf("backups hold %d lines, want the 1 logged line", total)
 	}
 }
+
+func TestReplay_LineLongerThan64KiB(t *testing.T) {
+	l, err := New(filepath.Join(t.TempDir(), "orders.log"), WithCompress(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	big := PlainOrder{ID: strings.Repeat("x", 200*1024), Qty: 1}
+	if err := Log(l, big, errors.New("timeout"), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotLen int
+	err = l.Replay(context.Background(), func(payload []byte) error {
+		var o PlainOrder
+		if err := json.Unmarshal(payload, &o); err != nil {
+			return err
+		}
+		gotLen = len(o.ID)
+		return nil
+	}, ReplayOptions{})
+	if err != nil {
+		t.Fatalf("Replay of a 200 KiB line: %v", err)
+	}
+	if gotLen != len(big.ID) {
+		t.Errorf("handler got an id of %d bytes, want %d", gotLen, len(big.ID))
+	}
+}

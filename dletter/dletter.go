@@ -30,6 +30,11 @@ type Logger struct {
 	pool         sync.Pool
 	parserPool   fastjson.ParserPool
 
+	// maxLineBytes is the longest line Replay can read back. lumberjack
+	// refuses writes larger than the file size limit, so no line it wrote
+	// is longer than that.
+	maxLineBytes int
+
 	syncWrites bool
 	// syncFile flushes the named file to stable storage. It is a field so
 	// tests can observe calls and inject failures.
@@ -68,9 +73,10 @@ type Loggable interface {
 
 func newWithWriter(retryWriter, deadWriter io.WriteCloser) *Logger {
 	return &Logger{
-		retryWriter: retryWriter,
-		deadWriter:  deadWriter,
-		syncFile:    fsyncPath,
+		retryWriter:  retryWriter,
+		deadWriter:   deadWriter,
+		syncFile:     fsyncPath,
+		maxLineBytes: maxLineBytes(defaultMaxSizeMB),
 		pool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 0, 1024)
@@ -101,7 +107,17 @@ func New(filename string, opts ...Option) (*Logger, error) {
 	l.filename = filename
 	l.deadFilename = deadFilename
 	l.syncWrites = cfg.syncWrites
+	l.maxLineBytes = maxLineBytes(cfg.maxSizeMB)
 	return l, nil
+}
+
+// maxLineBytes mirrors lumberjack's size limit: 0 or less means its default.
+func maxLineBytes(maxSizeMB int) int {
+	const megabyte = 1024 * 1024
+	if maxSizeMB <= 0 {
+		maxSizeMB = defaultMaxSizeMB
+	}
+	return maxSizeMB * megabyte
 }
 
 func newRotatingFile(filename string, cfg config) *lumberjack.Logger {

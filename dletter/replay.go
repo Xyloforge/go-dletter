@@ -99,6 +99,7 @@ func (l *Logger) replayFile(ctx context.Context, path string, handler Handler, o
 // ctx.Err() unwrapped when ctx is done.
 func (l *Logger) replayLines(ctx context.Context, r io.Reader, cp *checkpoint, handler Handler, opts ReplayOptions, payloadBuf *[]byte) error {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, l.maxLineBytes) // the default limit is 64 KiB
 	for line := int64(0); scanner.Scan(); line++ {
 		if line < cp.next {
 			continue
