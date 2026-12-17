@@ -554,3 +554,38 @@ func recordingHandler(t *testing.T, delivered *[]string, failIDs ...string) Hand
 		return nil
 	}
 }
+
+func TestRotate_BackToBackKeepsEveryBackup(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New(filepath.Join(dir, "orders.log"), WithCompress(false), WithMaxAge(0), WithMaxBackups(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	if err := Log(l, PlainOrder{ID: "ord-1", Qty: 1}, errors.New("timeout"), 1); err != nil {
+		t.Fatal(err)
+	}
+	// Without a guard, the second rotation usually lands in the same
+	// millisecond and renames the empty active file over the first backup.
+	for i := 0; i < 2; i++ {
+		if err := l.Rotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backups, err := l.backupFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backups) != 2 {
+		t.Fatalf("got %d backups, want 2: %v", len(backups), backups)
+	}
+	total := 0
+	for _, b := range backups {
+		total += countLines(t, b)
+	}
+	if total != 1 {
+		t.Errorf("backups hold %d lines, want the 1 logged line", total)
+	}
+}

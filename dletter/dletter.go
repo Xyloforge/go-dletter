@@ -24,6 +24,7 @@ type Logger struct {
 	deadFilename string // permanent-failure log path
 	retryMu      sync.Mutex
 	retryWriter  io.WriteCloser
+	lastRotate   time.Time // guarded by retryMu
 	deadMu       sync.Mutex
 	deadWriter   io.WriteCloser
 	pool         sync.Pool
@@ -306,10 +307,30 @@ func (l *Logger) Rotate() error {
 	l.retryMu.Lock()
 	defer l.retryMu.Unlock()
 
-	if r, ok := l.retryWriter.(rotator); ok {
-		return r.Rotate()
+	r, ok := l.retryWriter.(rotator)
+	if !ok {
+		return errors.New("underlying writer does not support rotation")
 	}
-	return errors.New("underlying writer does not support rotation")
+	waitForNextMillisecond(l.lastRotate)
+	err := r.Rotate()
+	l.lastRotate = time.Now()
+	return err
+}
+
+// waitForNextMillisecond sleeps until the wall clock is past the millisecond
+// of last. lumberjack names backups by millisecond, so a second rotation in
+// the same millisecond would rename the new file over the previous backup and
+// delete its unreplayed items. This happens when Replay is called again right
+// after it returned an error. Rotations that lumberjack starts by itself when
+// the file reaches its size limit are not covered.
+func waitForNextMillisecond(last time.Time) {
+	if last.IsZero() {
+		return
+	}
+	next := last.Truncate(time.Millisecond).Add(time.Millisecond)
+	if d := time.Until(next); d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // rotator is implemented by *lumberjack.Logger and by test writers that wrap it.
