@@ -20,13 +20,19 @@ import (
 // still be retried, and a permanent-failure log for items that have exhausted
 // their retry budget. Create one with [New].
 type Logger struct {
-	filename    string
-	retryMu     sync.Mutex
-	retryWriter io.WriteCloser
-	deadMu      sync.Mutex
-	deadWriter  io.WriteCloser
-	pool        sync.Pool
-	parserPool  fastjson.ParserPool
+	filename     string // retry log path
+	deadFilename string // permanent-failure log path
+	retryMu      sync.Mutex
+	retryWriter  io.WriteCloser
+	deadMu       sync.Mutex
+	deadWriter   io.WriteCloser
+	pool         sync.Pool
+	parserPool   fastjson.ParserPool
+
+	syncWrites bool
+	// syncFile flushes the named file to stable storage. It is a field so
+	// tests can observe calls and inject failures.
+	syncFile func(path string) error
 }
 
 // Envelope is the JSON structure written to disk for each failed item.
@@ -63,6 +69,7 @@ func newWithWriter(retryWriter, deadWriter io.WriteCloser) *Logger {
 	return &Logger{
 		retryWriter: retryWriter,
 		deadWriter:  deadWriter,
+		syncFile:    fsyncPath,
 		pool: sync.Pool{
 			New: func() any {
 				b := make([]byte, 0, 1024)
@@ -75,28 +82,12 @@ func newWithWriter(retryWriter, deadWriter io.WriteCloser) *Logger {
 // New creates a [Logger] that writes to filename (retry log) and
 // "permanent-<basename>" (permanent-failure log) in the same directory.
 // The directory is created if it does not exist. Use functional [Option]
-// values to configure log rotation (size, backups, age, compression).
+// values to configure log rotation (size, backups, age, compression) and
+// durability ([WithSyncWrites]).
 func New(filename string, opts ...Option) (*Logger, error) {
-	lj := &lumberjack.Logger{
-		Filename:   filename,
-		MaxSize:    100,
-		MaxBackups: 5,
-		MaxAge:     14,
-		Compress:   true,
-	}
-
-	permanentFailFile := "permanent-" + filepath.Base(filename)
-	lj2 := &lumberjack.Logger{
-		Filename:   filepath.Join(filepath.Dir(filename), permanentFailFile),
-		MaxSize:    100,
-		MaxBackups: 5,
-		MaxAge:     14,
-		Compress:   true,
-	}
-
+	cfg := defaultConfig()
 	for _, applyOpt := range opts {
-		applyOpt(lj)
-		applyOpt(lj2)
+		applyOpt(&cfg)
 	}
 
 	dir := filepath.Dir(filename)
@@ -104,9 +95,22 @@ func New(filename string, opts ...Option) (*Logger, error) {
 		return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
-	l := newWithWriter(lj, lj2)
+	deadFilename := filepath.Join(dir, "permanent-"+filepath.Base(filename))
+	l := newWithWriter(newRotatingFile(filename, cfg), newRotatingFile(deadFilename, cfg))
 	l.filename = filename
+	l.deadFilename = deadFilename
+	l.syncWrites = cfg.syncWrites
 	return l, nil
+}
+
+func newRotatingFile(filename string, cfg config) *lumberjack.Logger {
+	return &lumberjack.Logger{
+		Filename:   filename,
+		MaxSize:    cfg.maxSizeMB,
+		MaxBackups: cfg.maxBackups,
+		MaxAge:     cfg.maxAgeDays,
+		Compress:   cfg.compress,
+	}
 }
 
 // Log writes a failed item to the retry log as a single JSON line.
@@ -146,7 +150,7 @@ func Log[T any](l *Logger, data T, reason error, attempt int) error {
 	buf = append(buf, []byte("}\n")...)
 
 	l.retryMu.Lock()
-	_, err := l.retryWriter.Write(buf)
+	err := l.writeLine(l.retryWriter, l.filename, buf)
 	l.retryMu.Unlock()
 
 	*pBuf = buf[:0]
@@ -189,12 +193,44 @@ func LogPermanent[T any](l *Logger, data T, reason string) error {
 	buf = append(buf, []byte("}\n")...)
 
 	l.deadMu.Lock()
-	_, err := l.deadWriter.Write(buf)
+	err := l.writeLine(l.deadWriter, l.deadFilename, buf)
 	l.deadMu.Unlock()
 
 	*pBuf = buf[:0]
 	l.pool.Put(pBuf)
 	return err
+}
+
+// writeLine writes one encoded line to w and, when sync writes are enabled,
+// flushes the file at path before returning. The caller must hold the mutex
+// that guards w, so no other write (or rotation) can happen in between.
+func (l *Logger) writeLine(w io.Writer, path string, line []byte) error {
+	if _, err := w.Write(line); err != nil {
+		return fmt.Errorf("dletter: write: %w", err)
+	}
+	if !l.syncWrites {
+		return nil
+	}
+	if err := l.syncFile(path); err != nil {
+		return fmt.Errorf("dletter: fsync %s: %w", path, err)
+	}
+	return nil
+}
+
+// fsyncPath flushes the named file's data to stable storage.
+//
+// lumberjack does not expose its file handle, so the file is opened again.
+// fsync flushes the file (the inode), not one descriptor, so this also
+// flushes what was written through lumberjack's handle. It is opened
+// write-only because Windows needs write access to flush a file.
+func fsyncPath(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	return errors.Join(syncErr, closeErr)
 }
 
 // Close flushes and closes both the retry and permanent-failure log file

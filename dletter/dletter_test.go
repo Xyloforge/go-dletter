@@ -6,9 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
+
+// errInjected is returned by test seams that simulate a failing disk.
+var errInjected = errors.New("injected failure")
 
 // errWriter is a no-op writer whose Close returns a configurable error.
 type errWriter struct{ err error }
@@ -307,4 +312,99 @@ func TestLogWithUnserializableStruct(t *testing.T) {
 	if !errors.Is(err, err) {
 		t.Errorf("expected marshal error, got: %v", err)
 	}
+}
+
+func TestSyncWrites(t *testing.T) {
+	tests := []struct {
+		name       string
+		opts       []Option
+		syncErr    error
+		wantSynced []string // base names, in call order
+		wantErr    error
+	}{
+		{
+			name: "default: no fsync",
+		},
+		{
+			name: "disabled: no fsync",
+			opts: []Option{WithSyncWrites(false)},
+		},
+		{
+			name:       "enabled: each log file is synced after its write",
+			opts:       []Option{WithSyncWrites(true)},
+			wantSynced: []string{"sync.log", "permanent-sync.log"},
+		},
+		{
+			name:       "enabled: fsync failure is returned to the caller",
+			opts:       []Option{WithSyncWrites(true)},
+			syncErr:    errInjected,
+			wantSynced: []string{"sync.log", "permanent-sync.log"},
+			wantErr:    errInjected,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			l, err := New(filepath.Join(dir, "sync.log"), tt.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+
+			var synced []string
+			l.syncFile = func(path string) error {
+				synced = append(synced, filepath.Base(path))
+				return tt.syncErr
+			}
+
+			logErr := Log(l, PlainOrder{ID: "ord-1", Qty: 1}, errors.New("timeout"), 1)
+			permErr := LogPermanent(l, PlainOrder{ID: "ord-2", Qty: 1}, "gave up")
+
+			if !errors.Is(logErr, tt.wantErr) {
+				t.Errorf("Log error = %v, want %v", logErr, tt.wantErr)
+			}
+			if !errors.Is(permErr, tt.wantErr) {
+				t.Errorf("LogPermanent error = %v, want %v", permErr, tt.wantErr)
+			}
+			if !slices.Equal(synced, tt.wantSynced) {
+				t.Errorf("synced files = %v, want %v", synced, tt.wantSynced)
+			}
+			// The write happens before the fsync, so the line is in the file
+			// even when the fsync fails.
+			if got := countLines(t, filepath.Join(dir, "sync.log")); got != 1 {
+				t.Errorf("retry log has %d lines, want 1", got)
+			}
+		})
+	}
+}
+
+func TestSyncWrites_RealFsync(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New(filepath.Join(dir, "fsync.log"), WithSyncWrites(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	if err := Log(l, PlainOrder{ID: "ord-1", Qty: 1}, errors.New("timeout"), 1); err != nil {
+		t.Fatalf("Log with real fsync: %v", err)
+	}
+	if err := LogPermanent(l, PlainOrder{ID: "ord-2", Qty: 1}, "gave up"); err != nil {
+		t.Fatalf("LogPermanent with real fsync: %v", err)
+	}
+}
+
+// countLines returns the number of non-empty lines in the file at path.
+func countLines(t *testing.T, path string) int {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSpace(string(content))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
 }
