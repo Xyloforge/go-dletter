@@ -306,8 +306,13 @@ func (l *Logger) Rotate() error {
 	l.retryMu.Lock()
 	defer l.retryMu.Unlock()
 
-	if lj, ok := l.retryWriter.(*lumberjack.Logger); ok {
-		return lj.Rotate()
+	if r, ok := l.retryWriter.(rotator); ok {
+		return r.Rotate()
 	}
 	return errors.New("underlying writer does not support rotation")
+}
+
+// rotator is implemented by *lumberjack.Logger and by test writers that wrap it.
+type rotator interface {
+	Rotate() error
 }

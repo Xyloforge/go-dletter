@@ -395,10 +395,14 @@ func TestSyncWrites_RealFsync(t *testing.T) {
 	}
 }
 
-// countLines returns the number of non-empty lines in the file at path.
+// countLines returns the number of non-empty lines in the file at path,
+// or 0 if the file does not exist.
 func countLines(t *testing.T, path string) int {
 	t.Helper()
 	content, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

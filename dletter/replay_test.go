@@ -6,12 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 func BenchmarkReplay(b *testing.B) {
@@ -194,14 +199,11 @@ func TestReplay_StateFileResume(t *testing.T) {
 	}
 	backupPath := backups[0]
 
-	// Simulate a crash after 3 items by writing the state file directly.
-	// saveStateFile is package-internal and uses the same format the real code uses.
-	stateF, err := os.OpenFile(backupPath+"-state", os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
+	// Simulate a crash after 3 items by writing the checkpoint file directly,
+	// in the same format the real code uses.
+	if err := os.WriteFile(backupPath+"-state", encodeCheckpoint(3), 0644); err != nil {
 		t.Fatal(err)
 	}
-	saveStateFile(stateF, 3)
-	stateF.Close()
 
 	// Single Replay: must skip lines 0-2 and process only lines 3 and 4.
 	var count int32
@@ -302,5 +304,253 @@ func TestReplay_BackupMtimeOrder(t *testing.T) {
 	}
 	if order[0] != "first" || order[1] != "second" {
 		t.Errorf("wrong replay order: got %v, want [first second]", order)
+	}
+}
+
+func TestReplay_WriteFailureKeepsCheckpoint(t *testing.T) {
+	tests := []struct {
+		name        string
+		lines       []string
+		maxAttempts int
+		failLog     string   // "retry" or "permanent": rejects writes during the first Replay
+		failIDs     []string // the handler fails for these IDs
+
+		wantCheckpoint int64    // lines handled when the first Replay stops
+		wantFirst      []string // handler deliveries, first Replay
+		wantSecond     []string // handler deliveries, second Replay
+		wantRetry      int      // lines in the retry log after the second Replay
+		wantPermanent  int      // lines in the permanent log after the second Replay
+	}{
+		{
+			name:           "writing a failed item back to the retry log fails",
+			lines:          []string{entryLine("p-1", 0), entryLine("p-2", 0), entryLine("p-3", 0)},
+			failLog:        "retry",
+			failIDs:        []string{"p-2"},
+			wantCheckpoint: 1,
+			wantFirst:      []string{"p-1", "p-2"},
+			wantSecond:     []string{"p-2", "p-3"},
+			wantRetry:      1,
+		},
+		{
+			name:           "moving an exhausted item to the permanent log fails",
+			lines:          []string{entryLine("p-1", 0), entryLine("p-2", 3), entryLine("p-3", 0)},
+			maxAttempts:    3,
+			failLog:        "permanent",
+			wantCheckpoint: 1,
+			wantFirst:      []string{"p-1"},
+			wantSecond:     []string{"p-3"},
+			wantPermanent:  1,
+		},
+		{
+			name:           "checkpoint counts unparseable and exhausted lines",
+			lines:          []string{entryLine("p-1", 0), "not json", entryLine("p-2", 3), entryLine("p-3", 0)},
+			maxAttempts:    3,
+			failLog:        "retry",
+			failIDs:        []string{"p-3"},
+			wantCheckpoint: 3,
+			wantFirst:      []string{"p-1", "p-3"},
+			wantSecond:     []string{"p-3"},
+			wantRetry:      1,
+			wantPermanent:  2, // "not json" and p-2, each written once
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "orders.log")
+			l, err := New(logPath, WithCompress(false), WithMaxAge(0), WithMaxBackups(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+
+			backup := filepath.Join(dir, "orders-2020-01-01T00-00-00.000.log")
+			writeLines(t, backup, tt.lines)
+
+			target := &l.retryWriter
+			if tt.failLog == "permanent" {
+				target = &l.deadWriter
+			}
+			fw := injectFaults(t, target)
+			opts := ReplayOptions{MaxAttempts: tt.maxAttempts}
+			ctx := context.Background()
+
+			fw.fail.Store(true)
+			var first []string
+			err = l.Replay(ctx, recordingHandler(t, &first, tt.failIDs...), opts)
+			if !errors.Is(err, errInjected) {
+				t.Fatalf("first Replay error = %v, want %v", err, errInjected)
+			}
+			if got := readCheckpoint(t, backup); got != tt.wantCheckpoint {
+				t.Errorf("checkpoint after failure = %d, want %d", got, tt.wantCheckpoint)
+			}
+			if !slices.Equal(first, tt.wantFirst) {
+				t.Errorf("first Replay delivered %v, want %v", first, tt.wantFirst)
+			}
+
+			fw.fail.Store(false)
+			var second []string
+			if err := l.Replay(ctx, recordingHandler(t, &second, tt.failIDs...), opts); err != nil {
+				t.Fatalf("second Replay: %v", err)
+			}
+			if !slices.Equal(second, tt.wantSecond) {
+				t.Errorf("second Replay delivered %v, want %v", second, tt.wantSecond)
+			}
+			for _, p := range []string{backup, backup + "-state"} {
+				if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("%s should be removed after a complete replay, stat error: %v", filepath.Base(p), err)
+				}
+			}
+			if got := countLines(t, logPath); got != tt.wantRetry {
+				t.Errorf("retry log has %d lines, want %d", got, tt.wantRetry)
+			}
+			if got := countLines(t, filepath.Join(dir, "permanent-orders.log")); got != tt.wantPermanent {
+				t.Errorf("permanent log has %d lines, want %d", got, tt.wantPermanent)
+			}
+		})
+	}
+}
+
+func TestReplay_PermanentLogKeepsReason(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New(filepath.Join(dir, "orders.log"), WithCompress(false), WithMaxAge(0), WithMaxBackups(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	writeLines(t, filepath.Join(dir, "orders-2020-01-01T00-00-00.000.log"), []string{entryLine("p-1", 3)})
+	if err := l.Replay(context.Background(), recordingHandler(t, new([]string)), ReplayOptions{MaxAttempts: 3}); err != nil {
+		t.Fatal(err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(dir, "permanent-orders.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Reason  string          `json:"reason"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(content, &got); err != nil {
+		t.Fatalf("unmarshal %s: %v", content, err)
+	}
+	if got.Reason != "seed" {
+		t.Errorf("reason = %q, want %q (the original text, not JSON-quoted)", got.Reason, "seed")
+	}
+	if string(got.Payload) != `{"id":"p-1"}` {
+		t.Errorf("payload = %s, want {\"id\":\"p-1\"}", got.Payload)
+	}
+}
+
+func TestCheckpoint_SaveReportsWriteError(t *testing.T) {
+	cp, err := openCheckpoint(filepath.Join(t.TempDir(), "orders-x.log"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.save(1); err == nil {
+		t.Fatal("save on an unwritable checkpoint returned nil, want an error")
+	}
+	if cp.next != 0 {
+		t.Errorf("next = %d after a failed save, want 0", cp.next)
+	}
+}
+
+func TestCheckpoint_Decode(t *testing.T) {
+	corrupt := encodeCheckpoint(7)
+	corrupt[0] ^= 0xFF
+
+	tests := []struct {
+		name   string
+		buf    []byte
+		want   int64
+		wantOK bool
+	}{
+		{name: "valid", buf: encodeCheckpoint(42), want: 42, wantOK: true},
+		{name: "zero", buf: encodeCheckpoint(0), want: 0, wantOK: true},
+		{name: "corrupt check value", buf: corrupt, want: 0, wantOK: false},
+		{name: "short", buf: encodeCheckpoint(7)[:8], want: 0, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := decodeCheckpoint(tt.buf)
+			if got != tt.want || ok != tt.wantOK {
+				t.Errorf("decodeCheckpoint = (%d, %v), want (%d, %v)", got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+// faultyWriter wraps a Logger's lumberjack writer and fails every Write while
+// fail is set. Rotate and Close still reach lumberjack.
+type faultyWriter struct {
+	*lumberjack.Logger
+	fail atomic.Bool
+}
+
+func (w *faultyWriter) Write(p []byte) (int, error) {
+	if w.fail.Load() {
+		return 0, errInjected
+	}
+	return w.Logger.Write(p)
+}
+
+// injectFaults replaces *w (a Logger's retry or dead writer) with a faultyWriter.
+func injectFaults(t *testing.T, w *io.WriteCloser) *faultyWriter {
+	t.Helper()
+	lj, ok := (*w).(*lumberjack.Logger)
+	if !ok {
+		t.Fatalf("writer is %T, want *lumberjack.Logger", *w)
+	}
+	fw := &faultyWriter{Logger: lj}
+	*w = fw
+	return fw
+}
+
+// entryLine returns a retry-log line for a payload {"id": id}.
+func entryLine(id string, attempt int) string {
+	return fmt.Sprintf(`{"ts":1,"attempt":%d,"reason":"seed","payload":{"id":%q}}`, attempt, id)
+}
+
+func writeLines(t *testing.T, path string, lines []string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readCheckpoint(t *testing.T, backupPath string) int64 {
+	t.Helper()
+	buf, err := os.ReadFile(backupPath + "-state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, ok := decodeCheckpoint(buf)
+	if !ok {
+		t.Fatalf("checkpoint file %x is not valid", buf)
+	}
+	return next
+}
+
+// recordingHandler appends each delivered payload's id to delivered and
+// fails for the ids in failIDs.
+func recordingHandler(t *testing.T, delivered *[]string, failIDs ...string) Handler {
+	return func(payload []byte) error {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(payload, &p); err != nil {
+			t.Errorf("unexpected payload %s: %v", payload, err)
+			return err
+		}
+		*delivered = append(*delivered, p.ID)
+		if slices.Contains(failIDs, p.ID) {
+			return errors.New("downstream still failing")
+		}
+		return nil
 	}
 }
