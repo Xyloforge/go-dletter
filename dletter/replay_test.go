@@ -618,3 +618,45 @@ func TestReplay_LineLongerThan64KiB(t *testing.T) {
 		t.Errorf("handler got an id of %d bytes, want %d", gotLen, len(big.ID))
 	}
 }
+
+func TestReplay_WithSyncWrites(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "orders.log")
+	l, err := New(logPath, WithSyncWrites(true), WithCompress(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	var synced []string
+	l.syncFile = func(path string) error {
+		synced = append(synced, filepath.Base(path))
+		return fsyncPath(path) // the real fsync, observed
+	}
+
+	for _, id := range []string{"p-1", "p-2"} {
+		if err := Log(l, PlainOrder{ID: id, Qty: 1}, errors.New("timeout"), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []string{"orders.log", "orders.log"}; !slices.Equal(synced, want) {
+		t.Errorf("synced %v after two Log calls, want %v", synced, want)
+	}
+
+	synced = nil
+	var delivered []string
+	if err := l.Replay(context.Background(), recordingHandler(t, &delivered, "p-2"), ReplayOptions{}); err != nil {
+		t.Fatalf("Replay with sync writes: %v", err)
+	}
+	if want := []string{"p-1", "p-2"}; !slices.Equal(delivered, want) {
+		t.Errorf("delivered %v, want %v", delivered, want)
+	}
+	// p-2 failed again and was written back (and synced); the checkpoint
+	// fsyncs go through its own file handle and are not observed here.
+	if want := []string{"orders.log"}; !slices.Equal(synced, want) {
+		t.Errorf("synced %v during Replay, want %v", synced, want)
+	}
+	if got := countLines(t, logPath); got != 1 {
+		t.Errorf("retry log has %d lines, want 1", got)
+	}
+}
