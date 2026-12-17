@@ -1,5 +1,7 @@
 # go-dletter
 
+[![CI](https://github.com/Xyloforge/go-dletter/actions/workflows/ci.yml/badge.svg)](https://github.com/Xyloforge/go-dletter/actions/workflows/ci.yml)
+
 A file-backed dead-letter log for Go services. When an operation fails, `dletter` writes the payload to a local log file so it can be replayed later, with exponential backoff and a progress checkpoint so a restarted replay continues where it stopped.
 
 ```
