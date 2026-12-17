@@ -23,7 +23,7 @@ func main() {
 
 	dlq, err := dletter.New("logs/orders.log",
 		dletter.WithMaxSize(10),
-		dletter.WithCompress(true),
+		dletter.WithCompress(false),
 	)
 	if err != nil {
 		log.Fatalf("Failed to init DLQ: %v", err)

@@ -19,7 +19,7 @@ func defaultConfig() config {
 		maxSizeMB:  defaultMaxSizeMB,
 		maxBackups: 5,
 		maxAgeDays: 14,
-		compress:   true,
+		compress:   false, // compression races with Replay; see README "Durability and limits"
 	}
 }
 

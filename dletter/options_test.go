@@ -38,7 +38,7 @@ func TestOptions_Defaults(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected writer to be *lumberjack.Logger")
 	}
-	if lj.MaxSize != 100 || lj.MaxBackups != 5 || lj.MaxAge != 14 || !lj.Compress {
+	if lj.MaxSize != 100 || lj.MaxBackups != 5 || lj.MaxAge != 14 || lj.Compress {
 		t.Errorf("unexpected defaults: %+v", lj)
 	}
 	if l.syncWrites {

@@ -50,7 +50,7 @@ func main() {
         dletter.WithMaxSize(50),     // rotate at 50 MB
         dletter.WithMaxBackups(10),  // keep 10 rotated files
         dletter.WithMaxAge(30),      // delete backups older than 30 days
-        dletter.WithCompress(true),  // gzip rotated files
+        dletter.WithCompress(false), // keep off: see Durability and limits
     )
     if err != nil {
         log.Fatal(err)
@@ -104,7 +104,7 @@ Creates a `Logger` that writes to `<filename>` (retry log) and `permanent-<filen
 | `WithMaxSize(mb int)` | 100 MB | Rotate when the active log reaches this size |
 | `WithMaxBackups(n int)` | 5 | Maximum number of rotated backup files to keep |
 | `WithMaxAge(days int)` | 14 | Delete backups older than this many days |
-| `WithCompress(bool)` | true | Gzip-compress rotated backup files |
+| `WithCompress(bool)` | false | Gzip-compress rotated backup files (causes duplicate replay delivery; see below) |
 | `WithSyncWrites(bool)` | false | fsync after every `Log`/`LogPermanent` write and every replay checkpoint (see [Durability and limits](#durability-and-limits)) |
 
 Rotation deletes backups beyond `WithMaxBackups` or older than `WithMaxAge` whether or not they have been replayed, so size them for the longest outage you need to cover.
@@ -231,7 +231,7 @@ What the library does today, and where it stops:
 - **Write errors during replay**: if writing an item back to the retry log, moving it to the permanent-failure log, or saving the checkpoint fails, `Replay` returns the error and does not move the checkpoint past that item. The next `Replay` handles it again (`TestReplay_WriteFailureKeepsCheckpoint`).
 - **At-least-once delivery**: an item can reach your handler more than once: after a replay error as above, or when the process stops between your handler succeeding and the checkpoint being saved. Make handlers idempotent, for example keyed on an ID stored in the payload. `TestReplay_RestartBeforeCheckpoint` kills a replay process at exactly that point and shows a handler keyed on the payment ID applying each payment once.
 - **Retention**: rotation deletes backups beyond `WithMaxBackups` or older than `WithMaxAge`, replayed or not.
-- **Compression causes duplicate delivery**: with `WithCompress(true)` (the default), lumberjack compresses each rotated file in a background goroutine, while `Replay` reads that same file right after rotating it. Usually a `.gz` copy is left behind after `Replay` has handled and deleted the `.log`, so the next `Replay` delivers those items again, and an item that keeps failing is written back once per copy. A half-written `.gz` can also make `Replay` return a read error until a later call. Use `WithCompress(false)` if duplicates matter; this is not fixed yet.
+- **Compression causes duplicate delivery**: with `WithCompress(true)` (off by default), lumberjack compresses each rotated file in a background goroutine, while `Replay` reads that same file right after rotating it. Usually a `.gz` copy is left behind after `Replay` has handled and deleted the `.log`, so the next `Replay` delivers those items again, and an item that keeps failing is written back once per copy. A half-written `.gz` can also make `Replay` return a read error until a later call. Leave compression off unless duplicates are acceptable; this is not fixed yet.
 - **Single process**: one `Logger` per directory; concurrent use from several processes is not supported.
 
 ## Pattern: Retry Worker
