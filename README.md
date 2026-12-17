@@ -1,12 +1,12 @@
 # go-dletter
 
-A persistent dead-letter queue (DLQ) for Go services. When an operation fails, `dletter` writes the payload to disk so it can be replayed later — with automatic exponential-backoff retries and crash-safe resume.
+A file-backed dead-letter log for Go services. When an operation fails, `dletter` writes the payload to a local log file so it can be replayed later, with exponential backoff and a progress checkpoint so a restarted replay continues where it stopped.
 
 ```
 go get github.com/Xyloforge/go-dletter
 ```
 
-Requires **Go 1.22+** (uses generics and `slices`).
+Requires **Go 1.24+**.
 
 ---
 
@@ -14,10 +14,10 @@ Requires **Go 1.22+** (uses generics and `slices`).
 
 In any distributed system, operations fail transiently: database timeouts, downstream APIs being unavailable, network blips. Without a DLQ, those payloads are lost silently. With `dletter` you get:
 
-- **Zero-loss writes** — failed items are persisted to disk before the error is returned to the caller.
-- **Automatic retries** — a background worker replays items with exponential backoff (capped at 30 s).
-- **Permanent-failure tracking** — items that exhaust their retry budget move to a separate log for investigation.
-- **Crash-safe replay** — a state file tracks the last successfully processed line, so a restart doesn't reprocess everything from the beginning.
+- **Failed items written before `Log` returns**: the payload is written to the log file before the call returns (see [Durability and limits](#durability-and-limits)).
+- **Retries with backoff**: `Replay` re-runs your handler with exponential backoff (capped at 30 s). You decide when to call it, e.g. from a ticker (see [Pattern: Retry Worker](#pattern-retry-worker)).
+- **Permanent-failure tracking**: items that exhaust their retry budget move to a separate log for investigation.
+- **Resumable replay**: a state file records the last processed line, so a restart doesn't reprocess everything from the beginning.
 
 ---
 
@@ -113,7 +113,7 @@ func Log[T any](l *Logger, data T, reason error, attempt int) error
 
 Writes a failed item to the retry log. Thread-safe.
 
-- `data` — any value with json tags. If it implements `Loggable`, the zero-allocation path is used instead of `json.Marshal`.
+- `data` — any value with json tags. If it implements `Loggable`, its `AppendLog` method is used instead of `json.Marshal`.
 - `reason` — the error that caused the failure.
 - `attempt` — current attempt count (start at 1).
 
@@ -133,7 +133,7 @@ type Loggable interface {
 }
 ```
 
-Optional interface for zero-allocation serialization. If your payload type implements `Loggable`, `Log` will use `AppendLog` instead of `json.Marshal`. See [Performance: Zero-Allocation Serialization](#performance-zero-allocation-serialization) below.
+Optional interface for custom serialization that avoids `json.Marshal`. If your payload type implements `Loggable`, `Log` will use `AppendLog` instead of `json.Marshal`. See [Performance: Optional Custom Serialization](#performance-optional-custom-serialization) below.
 
 ---
 
@@ -150,7 +150,7 @@ Rotates the active log, then replays every backup file (oldest first). For each 
 3. If `handler` returns an error, the item is re-logged with an incremented attempt count.
 4. If `attempt >= MaxAttempts`, the item is moved to the permanent-failure log instead.
 
-Progress is checkpointed after each line so that a crash mid-replay resumes from where it left off.
+Progress is checkpointed after each line, so a replay that is interrupted resumes near where it left off. The item being handled at the moment of the interruption can be handled again, so make handlers idempotent.
 
 **`ReplayOptions`**
 
@@ -177,7 +177,7 @@ func LogPermanent[T any](l *Logger, data T, reason string) error
 
 Writes a failed item to the permanent-failure log. Thread-safe.
 
-- `data` — any value with json tags. If it implements `Loggable`, the zero-allocation path is used instead of `json.Marshal`.
+- `data` — any value with json tags. If it implements `Loggable`, its `AppendLog` method is used instead of `json.Marshal`.
 - `reason` — a human-readable cause of the permanent failure.
 
 ---
@@ -214,6 +214,16 @@ logs/
 
 ---
 
+## Durability and limits
+
+Be precise about what this library guarantees today:
+
+- **Process crash**: data passed to `Log` has been handed to the operating system before `Log` returns, so it survives the Go process crashing.
+- **Power loss or OS crash**: writes are not `fsync`ed, so the most recent entries can be lost.
+- **At-least-once replay**: if the process stops between your handler succeeding and the checkpoint being saved, that item is handled again on the next replay. Handlers must be idempotent (for example, keyed on an ID you store with the payload).
+- **Write errors during replay**: failures to re-log an item or to save the checkpoint are not yet reported back to the caller. Treat replay as best-effort until this is fixed.
+- **Single process**: one `Logger` per directory; concurrent use from several processes is not supported.
+
 ## Pattern: Retry Worker
 
 Run `Replay` in a background goroutine that wakes up on a schedule:
@@ -234,11 +244,11 @@ go func() {
 
 ---
 
-## Performance: Zero-Allocation Serialization
+## Performance: Optional Custom Serialization
 
 By default, `Log` serializes your payload with `json.Marshal`. For most services this is perfectly fine.
 
-If you're logging at very high throughput and `json.Marshal` allocation pressure shows up in profiles, implement the `Loggable` interface on your type. `Log` detects it at runtime and switches to the zero-allocation path automatically:
+If you're logging at very high throughput and `json.Marshal` allocation pressure shows up in profiles, implement the `Loggable` interface on your type. `Log` detects it at runtime and uses it automatically:
 
 ```go
 func (o Order) AppendLog(buf []byte) []byte {
@@ -273,7 +283,7 @@ make example  # run the example application
 | Manual retry loops | No persistence — if the process crashes, in-flight items are lost |
 | Message queues (Kafka, RabbitMQ, SQS) | Reliable, but require external infrastructure and operational overhead |
 | `go-retryablehttp` | HTTP-only; no disk persistence, no dead-letter tracking |
-| **dletter** | Single-binary, zero-infra, disk-backed DLQ with automatic retries and crash-safe resume |
+| **dletter** | Single-binary, zero-infra, file-backed dead-letter log with backoff retries and resumable replay |
 
 `dletter` is designed for services that need retry + persistence without adding a message broker to the stack.
 
