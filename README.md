@@ -31,6 +31,7 @@ package main
 import (
     "context"
     "encoding/json"
+    "errors"
     "fmt"
     "log"
     "time"
@@ -104,6 +105,9 @@ Creates a `Logger` that writes to `<filename>` (retry log) and `permanent-<filen
 | `WithMaxBackups(n int)` | 5 | Maximum number of rotated backup files to keep |
 | `WithMaxAge(days int)` | 14 | Delete backups older than this many days |
 | `WithCompress(bool)` | true | Gzip-compress rotated backup files |
+| `WithSyncWrites(bool)` | false | fsync after every `Log`/`LogPermanent` write and every replay checkpoint (see [Durability and limits](#durability-and-limits)) |
+
+Rotation deletes backups beyond `WithMaxBackups` or older than `WithMaxAge` whether or not they have been replayed, so size them for the longest outage you need to cover.
 
 ---
 
@@ -147,12 +151,14 @@ func (l *Logger) Replay(ctx context.Context, handler Handler, opts ReplayOptions
 
 Rotates the active log, then replays every backup file (oldest first). For each item:
 
-1. Waits with exponential backoff: `initialWait × 2^attempt` (max 30 s + ≤10 % jitter).
-2. Calls `handler(payload)`.
-3. If `handler` returns an error, the item is re-logged with an incremented attempt count.
-4. If `attempt >= MaxAttempts`, the item is moved to the permanent-failure log instead.
+1. If `MaxAttempts > 0` and `attempt >= MaxAttempts`, the item is moved to the permanent-failure log and the handler is not called.
+2. Otherwise waits with exponential backoff: `initialWait × 2^attempt` (max 30 s + ≤10 % jitter).
+3. Calls `handler(payload)`.
+4. If `handler` returns an error, the item is written back to the retry log with an incremented attempt count.
 
-Progress is checkpointed after each line, so a replay that is interrupted resumes near where it left off. The item being handled at the moment of the interruption can be handled again, so make handlers idempotent.
+A line that is not a valid entry is copied to the permanent-failure log as a JSON string instead of being dropped.
+
+A checkpoint is saved after each item once its outcome is recorded, so a replay that is interrupted resumes where it left off. If a write fails (writing the item back, moving it to the permanent-failure log, or saving the checkpoint), `Replay` stops and returns the error, and the next `Replay` starts again at that item. An item can therefore reach the handler more than once: make handlers idempotent. If `ctx` is done, `Replay` returns `ctx.Err()`.
 
 **`ReplayOptions`**
 
@@ -167,7 +173,7 @@ Progress is checkpointed after each line, so a replay that is interrupted resume
 type Handler func(payload []byte) error
 ```
 
-Return `nil` on success, an error if the item still can't be processed (it will be re-queued).
+Return `nil` on success, an error if the item still can't be processed (it is written back to the retry log for a later `Replay`).
 
 ---
 
@@ -218,12 +224,14 @@ logs/
 
 ## Durability and limits
 
-Be precise about what this library guarantees today:
+What the library does today, and where it stops:
 
-- **Process crash**: data passed to `Log` has been handed to the operating system before `Log` returns, so it survives the Go process crashing.
-- **Power loss or OS crash**: writes are not `fsync`ed, so the most recent entries can be lost.
-- **At-least-once replay**: if the process stops between your handler succeeding and the checkpoint being saved, that item is handled again on the next replay. Handlers must be idempotent (for example, keyed on an ID you store with the payload).
-- **Write errors during replay**: failures to re-log an item or to save the checkpoint are not yet reported back to the caller. Treat replay as best-effort until this is fixed.
+- **Process crash**: `Log` and `LogPermanent` hand the line to the operating system before returning, so it survives the Go process crashing.
+- **Power loss or OS crash**: by default writes are not `fsync`ed, so the most recent entries can be lost. With `WithSyncWrites(true)`, `Log`, `LogPermanent` and every replay checkpoint call `fsync` before returning, at the cost of one extra open/fsync/close per call. Only file contents are synced: the directory entry of a file created by rotation is not. If the `fsync` itself fails, the call returns an error even though the line may already be in the file.
+- **Write errors during replay**: if writing an item back to the retry log, moving it to the permanent-failure log, or saving the checkpoint fails, `Replay` returns the error and does not move the checkpoint past that item. The next `Replay` handles it again (`TestReplay_WriteFailureKeepsCheckpoint`).
+- **At-least-once delivery**: an item can reach your handler more than once: after a replay error as above, or when the process stops between your handler succeeding and the checkpoint being saved. Make handlers idempotent, for example keyed on an ID stored in the payload. `TestReplay_RestartBeforeCheckpoint` kills a replay process at exactly that point and shows a handler keyed on the payment ID applying each payment once.
+- **Retention**: rotation deletes backups beyond `WithMaxBackups` or older than `WithMaxAge`, replayed or not.
+- **Compression**: with `WithCompress(true)` (the default), lumberjack compresses rotated files in a background goroutine. A `Replay` that overlaps it can deliver some items twice, or return a read error for a half-written `.gz` file until a later `Replay`. `WithCompress(false)` avoids this.
 - **Single process**: one `Logger` per directory; concurrent use from several processes is not supported.
 
 ## Pattern: Retry Worker
@@ -271,9 +279,10 @@ dletter.Log(dlq, order, err, 1)
 ## Running Tests
 
 ```bash
-make test     # run all tests
-make bench    # run benchmarks with allocation stats
-make example  # run the example application
+make test             # run all tests
+go test -race ./...   # what CI runs, after go vet
+make bench            # run benchmarks with allocation stats
+make example          # run the example application
 ```
 
 ---
